@@ -1,0 +1,164 @@
+version: '3.8'
+name: proyecto-netflix
+
+services:
+  # Base de Datos con Apache AGE (Grafo Social)
+  db:
+    image: apache/age:latest
+    container_name: netflix-db
+    restart: always
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=netflix_db
+      - POSTGRES_HOST_AUTH_METHOD=trust
+    ports:
+      - "5433:5432"
+    command: postgres -c "shared_preload_libraries=age"
+    volumes:
+      - postgres_data_age:/var/lib/postgresql
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    networks:
+      - netflix-network
+
+  # Emulación de AWS (S3 para Almacenamiento y SQS para Mensajería)
+  localstack:
+    image: localstack/localstack:latest
+    container_name: netflix-aws
+    ports:
+      - "4566:4566"
+    environment:
+      - SERVICES=s3,sqs
+      - PERSISTENCE=1
+      - DOCKER_HOST=unix:///var/run/docker.sock
+      - LOCALSTACK_ACKNOWLEDGE_ACCOUNT_REQUIREMENT=1
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock"
+      - localstack_data:/var/lib/localstack
+      - ./init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:4566/_localstack/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - netflix-network
+
+  # Microservicio de Autenticación (Puerto 3003)
+  auth-service:
+    build: 
+      context: ./services/auth
+    container_name: netflix-auth
+    environment:
+      - PORT=3003
+      - DB_HOST=db
+      - DB_PORT=5432
+      - JWT_SECRET=${JWT_SECRET:-secret_para_desarrollo_netflix}
+    depends_on:
+      - db
+    networks:
+      - netflix-network
+
+  # Microservicio de Catálogo y SocialCache (Puerto 3004)
+  catalog-service:
+    build:
+      context: ./services/catalog
+    container_name: netflix-catalog
+    environment:
+      - PORT=3004
+      - DB_HOST=db
+      - DB_PORT=5432
+      - JWT_SECRET=${JWT_SECRET:-secret_para_desarrollo_netflix}
+    depends_on:
+      - db
+    networks:
+      - netflix-network
+
+  # Microservicio de Streaming (Puerto 3005)
+  streaming-service:
+    build:
+      context: ./services/streaming
+    container_name: netflix-streaming
+    environment:
+      - PORT=3005
+      - AWS_ENDPOINT=http://localstack:4566
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_REGION=us-east-1
+    depends_on:
+      localstack:
+        condition: service_healthy
+    networks:
+      - netflix-network
+
+  # Microservicio de IA (Movie AI Agent — Groq / SSE)
+  ai-service:
+    build:
+      context: ./services/ai
+    container_name: netflix-ai
+    environment:
+      - AI_PORT=3006
+      - JWT_SECRET=${JWT_SECRET:-secret_para_desarrollo_netflix}
+      - CATALOG_SERVICE_URL=http://catalog-service:3004
+      - GROQ_API_KEY=${GROQ_API_KEY}
+      - GROQ_BASE_URL=https://api.groq.com/openai/v1
+      - GROQ_MODEL=llama-3.1-8b-instant
+    depends_on:
+      - catalog-service
+    networks:
+      - netflix-network
+
+  # API Gateway (Express - Load Shedding y Ruteo)
+  gateway:
+    build:
+      context: ./services/gateway
+    container_name: netflix-gateway
+    ports:
+      - "3002:3002"
+    environment:
+      - PORT=3002
+      - AUTH_SERVICE_URL=http://auth-service:3003
+      - CATALOG_SERVICE_URL=http://catalog-service:3004
+      - STREAMING_SERVICE_URL=http://streaming-service:3005
+      - AI_SERVICE_URL=http://ai-service:3006
+    networks:
+      - netflix-network
+
+  # Worker Real (Procesamiento FFmpeg fMP4/AES-128)
+  worker:
+    build:
+      context: ./services/worker
+    container_name: netflix-worker
+    depends_on:
+      localstack:
+        condition: service_healthy
+    environment:
+      - AWS_ENDPOINT=http://localstack:4566
+      - SQS_QUEUE_URL=http://localstack:4566/000000000000/netflix-video-queue
+      - AWS_ACCESS_KEY_ID=test
+      - AWS_SECRET_ACCESS_KEY=test
+      - AWS_REGION=us-east-1
+    volumes:
+      - ./media:/app/media:ro
+    networks:
+      - netflix-network
+
+  # Web Application (Vite/React)
+  frontend:
+    build:
+      context: ../frontend
+    container_name: netflix-frontend
+    ports:
+      - "5173:5173"
+    environment:
+      - VITE_API_BASE_URL=http://localhost:3002/api/v1
+    networks:
+      - netflix-network
+
+networks:
+  netflix-network:
+    driver: bridge
+
+volumes:
+  postgres_data_age:
+  localstack_data:
